@@ -102,15 +102,20 @@ class CaseSelector:
     case_dir: Path
     file_a: Path
     file_b: Path
-    element_map: dict[str, tuple[int, int]]
-    element_options: list[str]
+    element_map_a: dict[str, tuple[int, int]]
+    element_options_a: list[str]
+    element_map_b: dict[str, tuple[int, int]]
+    element_options_b: list[str]
     container: ttk.LabelFrame
     selectors_frame: ttk.Frame
     count_var: tk.IntVar
-    nports: int
+    snp_count: int
+    nports_a: int
+    nports_b: int
     use_text_mode: bool = False
-    default_elements: list[str] = field(default_factory=list)
-    element_vars: list[tk.StringVar] = field(default_factory=list)
+    default_elements_a: list[str] = field(default_factory=list)
+    default_elements_b: list[str] = field(default_factory=list)
+    element_var_pairs: list[tuple[tk.StringVar, tk.StringVar]] = field(default_factory=list)
 
 
 class CompareApp:
@@ -136,7 +141,15 @@ class CompareApp:
 
         self.compare_element_map: dict[str, tuple[int, int]] = {}
         self.compare_element_options: list[str] = []
-        self.compare_element_vars: list[tk.StringVar] = []
+        self.compare_element_map_a: dict[str, tuple[int, int]] = {}
+        self.compare_element_options_a: list[str] = []
+        self.compare_element_map_b: dict[str, tuple[int, int]] = {}
+        self.compare_element_options_b: list[str] = []
+        self.compare_element_var_pairs: list[tuple[tk.StringVar, tk.StringVar]] = []
+        self.compare_file_count = 1
+        self.compare_default_elements_a: list[str] = []
+        self.compare_default_elements_b: list[str] = []
+        self.default_pair_cache: dict[tuple[str, int], list[str]] = {}
 
         self.case_selectors: list[CaseSelector] = []
         self.subfolder_warnings: list[str] = []
@@ -236,6 +249,7 @@ class CompareApp:
         )
         self.compare_count_spin.grid(row=2, column=1, sticky="w", **pad)
         self.compare_count_spin.bind("<FocusOut>", lambda _e: self._rebuild_compare_element_selectors())
+        self.compare_count_spin.state(["disabled"])
 
         self.compare_elements_frame = ttk.LabelFrame(parent, text="矩阵元素")
         self.compare_elements_frame.grid(row=3, column=0, columnspan=4, sticky="we", **pad)
@@ -346,6 +360,7 @@ class CompareApp:
         self.scan_progress_var.set("扫描状态：准备中")
         self.status_var.set("扫描中，请稍候...")
         self.scan_queue = queue.Queue()
+        self.default_pair_cache.clear()
 
         t = threading.Thread(
             target=self._scan_worker,
@@ -418,38 +433,47 @@ class CompareApp:
                             f"{folder_case_name}（无法快速识别端口数，请改为 .sNp 命名）"
                         )
                         continue
-                    if nports_a != nports_b:
-                        subfolder_warnings.append(
-                            f"{folder_case_name}（端口数不同: A={nports_a}, B={nports_b}）"
-                        )
-                        continue
-
-                    nports = nports_a
-                    use_text_mode = nports > MAX_COMBO_NPORTS
-                    element_options: list[str] = []
-                    element_map: dict[str, tuple[int, int]] = {}
+                    nports_base = min(nports_a, nports_b)
+                    use_text_mode = max(nports_a, nports_b) > MAX_COMBO_NPORTS
+                    element_options_a: list[str] = []
+                    element_map_a: dict[str, tuple[int, int]] = {}
+                    element_options_b: list[str] = []
+                    element_map_b: dict[str, tuple[int, int]] = {}
                     if not use_text_mode:
-                        for i in range(nports):
-                            for j in range(nports):
-                                key = self._format_element(matrix_type, i, j, nports)
-                                element_options.append(key)
-                                element_map[key] = (i, j)
+                        for i in range(nports_a):
+                            for j in range(nports_a):
+                                key = self._format_element(matrix_type, i, j, nports_a)
+                                element_options_a.append(key)
+                                element_map_a[key] = (i, j)
+                        for i in range(nports_b):
+                            for j in range(nports_b):
+                                key = self._format_element(matrix_type, i, j, nports_b)
+                                element_options_b.append(key)
+                                element_map_b[key] = (i, j)
 
-                    default_elements = self._pick_default_case_elements(
+                    snp_count = len(files)
+                    default_elements_a = self._build_default_elements(
                         matrix_type=matrix_type,
-                        nports=nports,
+                        nports=nports_base,
+                        count=snp_count,
                     )
+                    default_elements_b = list(default_elements_a)
                     cases_payload.append(
                         {
                             "case_name": case_name,
                             "case_dir": str(candidate),
                             "file_a": str(file_a),
                             "file_b": str(file_b),
-                            "element_map": element_map,
-                            "element_options": element_options,
-                            "nports": nports,
+                            "element_map_a": element_map_a,
+                            "element_options_a": element_options_a,
+                            "element_map_b": element_map_b,
+                            "element_options_b": element_options_b,
+                            "snp_count": snp_count,
+                            "nports_a": nports_a,
+                            "nports_b": nports_b,
                             "use_text_mode": use_text_mode,
-                            "default_elements": default_elements,
+                            "default_elements_a": default_elements_a,
+                            "default_elements_b": default_elements_b,
                         }
                     )
 
@@ -520,6 +544,7 @@ class CompareApp:
 
     def _apply_compare_scan_result(self, names: list[str], count: int) -> None:
         self.scan_progress.configure(mode="determinate", maximum=1, value=1)
+        self.compare_file_count = max(1, count)
         self.file_a_combo["values"] = names
         self.file_b_combo["values"] = names
 
@@ -528,6 +553,14 @@ class CompareApp:
             self.file_b_var.set("")
             self.compare_element_options = []
             self.compare_element_map.clear()
+            self.compare_element_options_a = []
+            self.compare_element_map_a.clear()
+            self.compare_element_options_b = []
+            self.compare_element_map_b.clear()
+            self.compare_default_elements_a = []
+            self.compare_default_elements_b = []
+            self.compare_element_count_var.set(1)
+            self.compare_count_spin.configure(to=1)
             self._rebuild_compare_element_selectors()
             self.status_var.set("扫描完成：根目录参数文件 0 个")
             return
@@ -537,6 +570,9 @@ class CompareApp:
         if self.file_b_var.get() not in names:
             self.file_b_var.set(names[0 if len(names) == 1 else 1])
 
+        self.compare_element_count_var.set(self.compare_file_count)
+        self.compare_count_spin.configure(to=self.compare_file_count)
+        self.compare_count_spin.state(["disabled"])
         self._refresh_compare_elements()
         self.status_var.set(f"扫描完成：根目录参数文件 {count} 个")
 
@@ -559,11 +595,16 @@ class CompareApp:
             case_dir = Path(str(item["case_dir"]))
             file_a = Path(str(item["file_a"]))
             file_b = Path(str(item["file_b"]))
-            element_map = dict(item["element_map"])
-            element_options = list(item["element_options"])
-            nports = int(item["nports"])
+            element_map_a = dict(item["element_map_a"])
+            element_options_a = list(item["element_options_a"])
+            element_map_b = dict(item["element_map_b"])
+            element_options_b = list(item["element_options_b"])
+            snp_count = int(item["snp_count"])
+            nports_a = int(item["nports_a"])
+            nports_b = int(item["nports_b"])
             use_text_mode = bool(item["use_text_mode"])
-            default_elements = list(item["default_elements"])
+            default_elements_a = list(item["default_elements_a"])
+            default_elements_b = list(item["default_elements_b"])
 
             box = ttk.LabelFrame(
                 self.case_inner,
@@ -572,11 +613,12 @@ class CompareApp:
             box.grid(row=row, column=0, sticky="we", padx=8, pady=6)
             box.columnconfigure(2, weight=1)
 
-            count_var = tk.IntVar(value=len(default_elements))
+            count_var = tk.IntVar(value=max(1, snp_count))
             ttk.Label(box, text="元素个数:").grid(row=0, column=0, sticky="e", padx=6, pady=4)
-            spin_to = MAX_ELEMENTS if use_text_mode else min(MAX_ELEMENTS, len(element_options))
-            spin = ttk.Spinbox(box, from_=1, to=max(1, spin_to), width=8, textvariable=count_var)
+            spin_to = max(1, snp_count)
+            spin = ttk.Spinbox(box, from_=1, to=spin_to, width=8, textvariable=count_var)
             spin.grid(row=0, column=1, sticky="w", padx=6, pady=4)
+            spin.state(["disabled"])
 
             selectors_frame = ttk.Frame(box)
             selectors_frame.grid(row=1, column=0, columnspan=3, sticky="we", padx=6, pady=4)
@@ -586,14 +628,19 @@ class CompareApp:
                 case_dir=case_dir,
                 file_a=file_a,
                 file_b=file_b,
-                element_map=element_map,
-                element_options=element_options,
+                element_map_a=element_map_a,
+                element_options_a=element_options_a,
+                element_map_b=element_map_b,
+                element_options_b=element_options_b,
                 container=box,
                 selectors_frame=selectors_frame,
                 count_var=count_var,
-                nports=nports,
+                snp_count=snp_count,
+                nports_a=nports_a,
+                nports_b=nports_b,
                 use_text_mode=use_text_mode,
-                default_elements=default_elements,
+                default_elements_a=default_elements_a,
+                default_elements_b=default_elements_b,
             )
             self.case_selectors.append(case_selector)
 
@@ -679,20 +726,30 @@ class CompareApp:
                     continue
 
                 nports = nports_a
-                use_text_mode = nports > MAX_COMBO_NPORTS
-                element_options: list[str] = []
-                element_map: dict[str, tuple[int, int]] = {}
+                use_text_mode = max(nports_a, nports_b) > MAX_COMBO_NPORTS
+                element_options_a: list[str] = []
+                element_map_a: dict[str, tuple[int, int]] = {}
+                element_options_b: list[str] = []
+                element_map_b: dict[str, tuple[int, int]] = {}
                 if not use_text_mode:
-                    for i in range(nports):
-                        for j in range(nports):
-                            key = self._format_element(matrix_type, i, j, nports)
-                            element_options.append(key)
-                            element_map[key] = (i, j)
+                    for i in range(nports_a):
+                        for j in range(nports_a):
+                            key = self._format_element(matrix_type, i, j, nports_a)
+                            element_options_a.append(key)
+                            element_map_a[key] = (i, j)
+                    for i in range(nports_b):
+                        for j in range(nports_b):
+                            key = self._format_element(matrix_type, i, j, nports_b)
+                            element_options_b.append(key)
+                            element_map_b[key] = (i, j)
 
-                default_elements = self._pick_default_case_elements(
+                snp_count = len(files)
+                default_elements_a = self._build_default_elements(
                     matrix_type=matrix_type,
-                    nports=nports,
+                    nports=min(nports_a, nports_b),
+                    count=snp_count,
                 )
+                default_elements_b = list(default_elements_a)
             except Exception as exc:
                 self.subfolder_warnings.append(f"{folder_case_name}（文件解析失败: {exc}）")
                 continue
@@ -704,11 +761,12 @@ class CompareApp:
             box.grid(row=row, column=0, sticky="we", padx=8, pady=6)
             box.columnconfigure(2, weight=1)
 
-            count_var = tk.IntVar(value=len(default_elements))
+            count_var = tk.IntVar(value=max(1, snp_count))
             ttk.Label(box, text="元素个数:").grid(row=0, column=0, sticky="e", padx=6, pady=4)
-            spin_to = MAX_ELEMENTS if use_text_mode else min(MAX_ELEMENTS, len(element_options))
-            spin = ttk.Spinbox(box, from_=1, to=max(1, spin_to), width=8, textvariable=count_var)
+            spin_to = max(1, snp_count)
+            spin = ttk.Spinbox(box, from_=1, to=spin_to, width=8, textvariable=count_var)
             spin.grid(row=0, column=1, sticky="w", padx=6, pady=4)
+            spin.state(["disabled"])
 
             selectors_frame = ttk.Frame(box)
             selectors_frame.grid(row=1, column=0, columnspan=3, sticky="we", padx=6, pady=4)
@@ -718,14 +776,19 @@ class CompareApp:
                 case_dir=candidate,
                 file_a=file_a,
                 file_b=file_b,
-                element_map=element_map,
-                element_options=element_options,
+                element_map_a=element_map_a,
+                element_options_a=element_options_a,
+                element_map_b=element_map_b,
+                element_options_b=element_options_b,
                 container=box,
                 selectors_frame=selectors_frame,
                 count_var=count_var,
-                nports=nports,
+                snp_count=snp_count,
+                nports_a=nports_a,
+                nports_b=nports_b,
                 use_text_mode=use_text_mode,
-                default_elements=default_elements,
+                default_elements_a=default_elements_a,
+                default_elements_b=default_elements_b,
             )
             self.case_selectors.append(case_selector)
 
@@ -743,14 +806,15 @@ class CompareApp:
             return f"{matrix_type}{i + 1}{j + 1}"
         return f"{matrix_type}{i + 1},{j + 1}"
 
-    @staticmethod
-    def _pick_default_case_elements(
-        matrix_type: str,
-        nports: int,
-    ) -> list[str]:
+    def _pick_default_pair(self, matrix_type: str, nports: int) -> list[str]:
+        key = (matrix_type.upper(), nports)
+        if key in self.default_pair_cache:
+            return self.default_pair_cache[key]
+
         if nports <= 1:
-            key = CompareApp._format_element(matrix_type, 0, 0, nports)
-            return [key]
+            elem = CompareApp._format_element(matrix_type, 0, 0, nports)
+            self.default_pair_cache[key] = [elem]
+            return self.default_pair_cache[key]
 
         diag = [CompareApp._format_element(matrix_type, k, k, nports) for k in range(nports)]
         offdiag = [
@@ -760,30 +824,60 @@ class CompareApp:
             if i != j
         ]
         if not diag or not offdiag:
-            return [CompareApp._format_element(matrix_type, 0, 0, nports)]
+            pair = [CompareApp._format_element(matrix_type, 0, 0, nports)]
+        else:
+            pair = [random.choice(diag), random.choice(offdiag)]
 
-        return [random.choice(diag), random.choice(offdiag)]
+        self.default_pair_cache[key] = pair
+        return pair
+
+    def _build_default_elements(self, matrix_type: str, nports: int, count: int) -> list[str]:
+        pair = self._pick_default_pair(matrix_type, nports)
+        if count <= 1:
+            return [pair[0]]
+        if len(pair) == 1:
+            return [pair[0] for _ in range(count)]
+        return [pair[i % 2] for i in range(count)]
 
     def _refresh_compare_elements(self) -> None:
         try:
             file_a, file_b = self._resolve_compare_paths()
             net_a = load_network(str(file_a))
             net_b = load_network(str(file_b))
-            if net_a.nports != net_b.nports:
-                raise ValueError(f"两个文件端口数不同: A={net_a.nports}, B={net_b.nports}")
 
             matrix_type = self.compare_matrix_type_var.get().strip().upper()
-            self.compare_element_options = []
-            self.compare_element_map.clear()
+            self.compare_element_options_a = []
+            self.compare_element_map_a.clear()
             for i in range(net_a.nports):
                 for j in range(net_a.nports):
                     key = self._format_element(matrix_type, i, j, net_a.nports)
-                    self.compare_element_options.append(key)
-                    self.compare_element_map[key] = (i, j)
+                    self.compare_element_options_a.append(key)
+                    self.compare_element_map_a[key] = (i, j)
+            self.compare_element_options_b = []
+            self.compare_element_map_b.clear()
+            for i in range(net_b.nports):
+                for j in range(net_b.nports):
+                    key = self._format_element(matrix_type, i, j, net_b.nports)
+                    self.compare_element_options_b.append(key)
+                    self.compare_element_map_b[key] = (i, j)
+            self.compare_default_elements_a = self._build_default_elements(
+                matrix_type=matrix_type,
+                nports=net_a.nports,
+                count=self.compare_file_count,
+            )
+            self.compare_default_elements_b = self._build_default_elements(
+                matrix_type=matrix_type,
+                nports=net_b.nports,
+                count=self.compare_file_count,
+            )
             self._rebuild_compare_element_selectors()
         except Exception:
-            self.compare_element_options = []
-            self.compare_element_map.clear()
+            self.compare_element_options_a = []
+            self.compare_element_map_a.clear()
+            self.compare_element_options_b = []
+            self.compare_element_map_b.clear()
+            self.compare_default_elements_a = []
+            self.compare_default_elements_b = []
             self._rebuild_compare_element_selectors()
 
     def _resolve_compare_paths(self) -> tuple[Path, Path]:
@@ -810,26 +904,48 @@ class CompareApp:
             count = int(self.compare_element_count_var.get())
         except (ValueError, tk.TclError):
             count = 1
-        count = max(1, min(MAX_ELEMENTS, count))
+        # In auto mode, number of selectors always follows SNP file count.
+        count = max(1, self.compare_file_count)
         self.compare_element_count_var.set(count)
 
-        self.compare_element_vars.clear()
+        self.compare_element_var_pairs.clear()
         for idx in range(count):
             ttk.Label(self.compare_elements_frame, text=f"元素 {idx + 1}:").grid(
                 row=idx, column=0, sticky="e", padx=6, pady=4
             )
-            var = tk.StringVar()
-            combo = ttk.Combobox(
+            var_a = tk.StringVar()
+            var_b = tk.StringVar()
+            combo_a = ttk.Combobox(
                 self.compare_elements_frame,
-                textvariable=var,
+                textvariable=var_a,
                 state="readonly",
-                values=self.compare_element_options,
+                values=self.compare_element_options_a,
                 width=16,
             )
-            combo.grid(row=idx, column=1, sticky="w", padx=6, pady=4)
-            if self.compare_element_options:
-                var.set(self.compare_element_options[min(idx, len(self.compare_element_options) - 1)])
-            self.compare_element_vars.append(var)
+            combo_a.grid(row=idx, column=1, sticky="w", padx=6, pady=4)
+            ttk.Label(self.compare_elements_frame, text="vs").grid(
+                row=idx, column=2, sticky="e", padx=4, pady=4
+            )
+            combo_b = ttk.Combobox(
+                self.compare_elements_frame,
+                textvariable=var_b,
+                state="readonly",
+                values=self.compare_element_options_b,
+                width=16,
+            )
+            combo_b.grid(row=idx, column=3, sticky="w", padx=6, pady=4)
+
+            if idx < len(self.compare_default_elements_a):
+                var_a.set(self.compare_default_elements_a[idx])
+            elif self.compare_element_options_a:
+                var_a.set(self.compare_element_options_a[min(idx, len(self.compare_element_options_a) - 1)])
+
+            if idx < len(self.compare_default_elements_b):
+                var_b.set(self.compare_default_elements_b[idx])
+            elif self.compare_element_options_b:
+                var_b.set(self.compare_element_options_b[min(idx, len(self.compare_element_options_b) - 1)])
+
+            self.compare_element_var_pairs.append((var_a, var_b))
 
     def _rebuild_case_element_selectors(self, case: CaseSelector) -> None:
         for widget in case.selectors_frame.winfo_children():
@@ -839,39 +955,59 @@ class CompareApp:
             count = int(case.count_var.get())
         except (ValueError, tk.TclError):
             count = 1
-        max_count = MAX_ELEMENTS if case.use_text_mode else len(case.element_options)
-        count = max(1, min(MAX_ELEMENTS, max_count, count))
+        # In auto mode, number of selectors always follows case SNP file count.
+        count = max(1, case.snp_count)
         case.count_var.set(count)
-        case.element_vars.clear()
+        case.element_var_pairs.clear()
 
         for idx in range(count):
             ttk.Label(case.selectors_frame, text=f"元素 {idx + 1}:").grid(
                 row=idx, column=0, sticky="e", padx=6, pady=3
             )
-            var = tk.StringVar()
+            var_a = tk.StringVar()
+            var_b = tk.StringVar()
             if case.use_text_mode:
-                ttk.Entry(case.selectors_frame, textvariable=var, width=18).grid(
+                ttk.Entry(case.selectors_frame, textvariable=var_a, width=16).grid(
                     row=idx, column=1, sticky="w", padx=6, pady=3
                 )
+                ttk.Label(case.selectors_frame, text="vs").grid(
+                    row=idx, column=2, sticky="e", padx=4, pady=3
+                )
+                ttk.Entry(case.selectors_frame, textvariable=var_b, width=16).grid(
+                    row=idx, column=3, sticky="w", padx=6, pady=3
+                )
                 ttk.Label(case.selectors_frame, text="格式: S1,1 / Z2,3").grid(
-                    row=idx, column=2, sticky="w", padx=6, pady=3
+                    row=idx, column=4, sticky="w", padx=6, pady=3
                 )
             else:
-                combo = ttk.Combobox(
+                combo_a = ttk.Combobox(
                     case.selectors_frame,
-                    textvariable=var,
+                    textvariable=var_a,
                     state="readonly",
-                    values=case.element_options,
+                    values=case.element_options_a,
                     width=16,
                 )
-                combo.grid(row=idx, column=1, sticky="w", padx=6, pady=3)
-            if idx < len(case.default_elements) and case.default_elements[idx] in case.element_options:
-                var.set(case.default_elements[idx])
-            elif case.element_options:
-                var.set(case.element_options[min(idx, len(case.element_options) - 1)])
-            elif idx < len(case.default_elements):
-                var.set(case.default_elements[idx])
-            case.element_vars.append(var)
+                combo_a.grid(row=idx, column=1, sticky="w", padx=6, pady=3)
+                ttk.Label(case.selectors_frame, text="vs").grid(
+                    row=idx, column=2, sticky="e", padx=4, pady=3
+                )
+                combo_b = ttk.Combobox(
+                    case.selectors_frame,
+                    textvariable=var_b,
+                    state="readonly",
+                    values=case.element_options_b,
+                    width=16,
+                )
+                combo_b.grid(row=idx, column=3, sticky="w", padx=6, pady=3)
+            if idx < len(case.default_elements_a):
+                var_a.set(case.default_elements_a[idx])
+            elif case.element_options_a:
+                var_a.set(case.element_options_a[min(idx, len(case.element_options_a) - 1)])
+            if idx < len(case.default_elements_b):
+                var_b.set(case.default_elements_b[idx])
+            elif case.element_options_b:
+                var_b.set(case.element_options_b[min(idx, len(case.element_options_b) - 1)])
+            case.element_var_pairs.append((var_a, var_b))
 
     @staticmethod
     def _sanitize_name(text: str) -> str:
@@ -894,35 +1030,70 @@ class CompareApp:
             raise ValueError("index out of range")
         return i, j
 
-    def _get_selected_compare_elements(self) -> list[str]:
-        selected = [v.get().strip() for v in self.compare_element_vars if v.get().strip()]
-        if not selected:
-            raise ValueError("请至少选择一个矩阵元素")
-        invalid = [s for s in selected if s not in self.compare_element_map]
-        if invalid:
-            raise ValueError(f"参数索引越界: {', '.join(invalid)}")
-        return list(dict.fromkeys(selected))
+    def _get_selected_compare_elements(
+        self,
+    ) -> list[tuple[str, str, tuple[int, int], tuple[int, int]]]:
+        selected: list[tuple[str, str, tuple[int, int], tuple[int, int]]] = []
+        for var_a, var_b in self.compare_element_var_pairs:
+            elem_a = var_a.get().strip()
+            elem_b = var_b.get().strip()
+            if not elem_a or not elem_b:
+                continue
+            if elem_a not in self.compare_element_map_a:
+                raise ValueError(f"文件A参数索引越界: {elem_a}")
+            if elem_b not in self.compare_element_map_b:
+                raise ValueError(f"文件B参数索引越界: {elem_b}")
+            selected.append(
+                (
+                    elem_a,
+                    elem_b,
+                    self.compare_element_map_a[elem_a],
+                    self.compare_element_map_b[elem_b],
+                )
+            )
 
-    def _get_selected_case_elements(self, case: CaseSelector) -> list[str]:
-        selected = [v.get().strip() for v in case.element_vars if v.get().strip()]
+        if not selected:
+            raise ValueError("请至少选择一组矩阵元素")
+
+        # Deduplicate by pair order
+        dedup: dict[tuple[str, str], tuple[str, str, tuple[int, int], tuple[int, int]]] = {}
+        for item in selected:
+            dedup[(item[0], item[1])] = item
+        return list(dedup.values())
+
+    def _get_selected_case_elements(
+        self, case: CaseSelector
+    ) -> list[tuple[str, str, tuple[int, int], tuple[int, int]]]:
+        selected: list[tuple[str, str, tuple[int, int], tuple[int, int]]] = []
+        for var_a, var_b in case.element_var_pairs:
+            elem_a = var_a.get().strip()
+            elem_b = var_b.get().strip()
+            if not elem_a or not elem_b:
+                continue
+            if case.use_text_mode:
+                try:
+                    idx_a = self._parse_element_to_index(elem_a, case.nports_a)
+                    idx_b = self._parse_element_to_index(elem_b, case.nports_b)
+                except ValueError:
+                    raise ValueError(
+                        f"案例 {case.case_name} 参数格式错误: {elem_a} vs {elem_b}，请用 S1,1 或 Z2,3"
+                    )
+            else:
+                if elem_a not in case.element_map_a:
+                    raise ValueError(f"案例 {case.case_name} 文件A参数索引越界: {elem_a}")
+                if elem_b not in case.element_map_b:
+                    raise ValueError(f"案例 {case.case_name} 文件B参数索引越界: {elem_b}")
+                idx_a = case.element_map_a[elem_a]
+                idx_b = case.element_map_b[elem_b]
+            selected.append((elem_a, elem_b, idx_a, idx_b))
+
         if not selected:
             raise ValueError(f"案例 {case.case_name} 未选择矩阵元素")
-        if case.use_text_mode:
-            invalid: list[str] = []
-            for s in selected:
-                try:
-                    self._parse_element_to_index(s, case.nports)
-                except ValueError:
-                    invalid.append(s)
-            if invalid:
-                raise ValueError(
-                    f"案例 {case.case_name} 参数格式错误: {', '.join(invalid)}，请用 S1,1 或 Z2,3"
-                )
-        else:
-            invalid = [s for s in selected if s not in case.element_map]
-            if invalid:
-                raise ValueError(f"案例 {case.case_name} 参数索引越界: {', '.join(invalid)}")
-        return list(dict.fromkeys(selected))
+
+        dedup: dict[tuple[str, str], tuple[str, str, tuple[int, int], tuple[int, int]]] = {}
+        for item in selected:
+            dedup[(item[0], item[1])] = item
+        return list(dedup.values())
 
     def _compare_pair_for_elements(
         self,
@@ -990,6 +1161,69 @@ class CompareApp:
 
         return results
 
+    def _compare_pair_for_mixed_elements(
+        self,
+        file_a: Path,
+        file_b: Path,
+        matrix_type: str,
+        element_pairs: list[tuple[str, str, tuple[int, int], tuple[int, int]]],
+        output_dir: Path,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> list[tuple[str, Path, Path, float]]:
+        net_a = load_network(str(file_a))
+        net_b = load_network(str(file_b))
+
+        safe_a = self._sanitize_name(file_a.stem)
+        safe_b = self._sanitize_name(file_b.stem)
+        results: list[tuple[str, Path, Path, float]] = []
+
+        for elem_a, elem_b, idx_a, idx_b in element_pairs:
+            if progress_cb:
+                progress_cb(f"{elem_a} vs {elem_b}: 计算误差")
+            series_a = extract_parameter_series(net_a, idx_a[0], idx_a[1], matrix_type)
+            series_b = extract_parameter_series(net_b, idx_b[0], idx_b[1], matrix_type)
+
+            aligned = align_and_interpolate(
+                series_a.frequency_hz,
+                series_a.value,
+                series_b.frequency_hz,
+                series_b.value,
+            )
+            err = compute_error_percent(aligned.value_a, aligned.value_b)
+            mean_error = float(np.nanmean(err)) if not np.all(np.isnan(err)) else float("nan")
+
+            pair_label = f"{elem_a}_vs_{elem_b}"
+            safe_pair = self._sanitize_name(pair_label)
+            prefix = f"compare_{matrix_type}_{safe_pair}_{safe_a}_vs_{safe_b}"
+            curve_png = output_dir / f"{prefix}_curve.png"
+            error_png = output_dir / f"{prefix}_error.png"
+
+            if progress_cb:
+                progress_cb(f"{elem_a} vs {elem_b}: 输出参数曲线图")
+            save_comparison_plot(
+                output_png=str(curve_png),
+                frequency_hz=aligned.frequency_hz,
+                value_a=aligned.value_a,
+                value_b=aligned.value_b,
+                label_a=f"{file_a.name} {elem_a}",
+                label_b=f"{file_b.name} {elem_b}",
+                element_label=pair_label,
+            )
+            if progress_cb:
+                progress_cb(f"{elem_a} vs {elem_b}: 输出误差曲线图")
+            save_error_plot(
+                output_png=str(error_png),
+                frequency_hz=aligned.frequency_hz,
+                error_percent=err,
+                element_label=pair_label,
+                label_a=file_a.name,
+                label_b=file_b.name,
+            )
+
+            results.append((pair_label, curve_png, error_png, mean_error))
+
+        return results
+
     def _run_compare(self) -> None:
         if self.mode_var.get() != "compare":
             messagebox.showerror("错误", "当前为报告模式，请切换到执行比较模式")
@@ -1001,14 +1235,13 @@ class CompareApp:
             if matrix_type not in {"S", "Z"}:
                 raise ValueError("参数类型仅支持 S/Z")
 
-            elements = self._get_selected_compare_elements()
-            results = self._compare_pair_for_elements(
+            element_pairs = self._get_selected_compare_elements()
+            results = self._compare_pair_for_mixed_elements(
                 file_a=file_a,
                 file_b=file_b,
                 matrix_type=matrix_type,
-                elements=elements,
-                element_map=self.compare_element_map,
                 output_dir=file_a.parent,
+                element_pairs=element_pairs,
             )
 
             lines = [f"执行成功，共生成 {len(results) * 2} 张 PNG"]
@@ -1080,22 +1313,15 @@ class CompareApp:
                     passed=False,
                 )
 
-                elements = self._get_selected_case_elements(case_selector)
-                runtime_map = dict(case_selector.element_map)
-                if case_selector.use_text_mode:
-                    for element in elements:
-                        runtime_map[element] = self._parse_element_to_index(
-                            element, case_selector.nports
-                        )
+                element_pairs = self._get_selected_case_elements(case_selector)
                 case_assets = report_root / Path(case_selector.case_name)
                 case_assets.mkdir(parents=True, exist_ok=True)
 
-                results = self._compare_pair_for_elements(
+                results = self._compare_pair_for_mixed_elements(
                     file_a=case_selector.file_a,
                     file_b=case_selector.file_b,
                     matrix_type=matrix_type,
-                    elements=elements,
-                    element_map=runtime_map,
+                    element_pairs=element_pairs,
                     output_dir=case_assets,
                     progress_cb=lambda msg, case_name=case_selector.case_name: tick(
                         f"案例 {case_name}: {msg}"
