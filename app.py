@@ -12,6 +12,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
 import numpy as np
 
 from alignment import AlignmentError, align_and_interpolate
@@ -102,9 +104,9 @@ class CaseSelector:
     case_dir: Path
     file_a: Path
     file_b: Path
-    element_map_a: dict[str, tuple[int, int]]
+    element_map_a: dict[str, tuple[int, int, str]]
     element_options_a: list[str]
-    element_map_b: dict[str, tuple[int, int]]
+    element_map_b: dict[str, tuple[int, int, str]]
     element_options_b: list[str]
     container: ttk.LabelFrame
     selectors_frame: ttk.Frame
@@ -141,15 +143,20 @@ class CompareApp:
 
         self.compare_element_map: dict[str, tuple[int, int]] = {}
         self.compare_element_options: list[str] = []
-        self.compare_element_map_a: dict[str, tuple[int, int]] = {}
+        self.compare_element_map_a: dict[str, tuple[int, int, str]] = {}
         self.compare_element_options_a: list[str] = []
-        self.compare_element_map_b: dict[str, tuple[int, int]] = {}
+        self.compare_element_map_b: dict[str, tuple[int, int, str]] = {}
         self.compare_element_options_b: list[str] = []
         self.compare_element_var_pairs: list[tuple[tk.StringVar, tk.StringVar]] = []
         self.compare_file_count = 1
         self.compare_default_elements_a: list[str] = []
         self.compare_default_elements_b: list[str] = []
         self.default_pair_cache: dict[tuple[str, int], list[str]] = {}
+        self.compare_force_type: str | None = None
+        self.report_force_type: str | None = None
+        self.compare_results_cache: list[dict[str, object]] = []
+        self.compare_canvas: FigureCanvasTkAgg | None = None
+        self.compare_figure: Figure | None = None
 
         self.case_selectors: list[CaseSelector] = []
         self.subfolder_warnings: list[str] = []
@@ -226,7 +233,7 @@ class CompareApp:
             width=10,
         )
         self.compare_matrix_combo.grid(row=0, column=1, sticky="w", **pad)
-        self.compare_matrix_combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_compare_elements())
+        self.compare_matrix_combo.bind("<<ComboboxSelected>>", self._on_compare_matrix_change)
 
         ttk.Label(parent, text="文件 A:").grid(row=1, column=0, sticky="e", **pad)
         self.file_a_combo = ttk.Combobox(parent, textvariable=self.file_a_var, state="readonly", width=42)
@@ -256,6 +263,14 @@ class CompareApp:
 
         self.compare_button = ttk.Button(parent, text="执行比较", command=self._run_compare)
         self.compare_button.grid(row=4, column=0, sticky="w", **pad)
+        self.compare_save_button = ttk.Button(
+            parent, text="保存当前对比图", command=self._save_compare_figure
+        )
+        self.compare_save_button.grid(row=4, column=1, sticky="w", **pad)
+        self.compare_save_button.state(["disabled"])
+
+        self.compare_plot_frame = ttk.LabelFrame(parent, text="对比图预览")
+        self.compare_plot_frame.grid(row=5, column=0, columnspan=4, sticky="we", **pad)
 
         parent.columnconfigure(3, weight=1)
         self._rebuild_compare_element_selectors()
@@ -285,7 +300,7 @@ class CompareApp:
             width=10,
         )
         self.report_matrix_combo.grid(row=2, column=1, sticky="w", **pad)
-        self.report_matrix_combo.bind("<<ComboboxSelected>>", lambda _e: self._scan_folder())
+        self.report_matrix_combo.bind("<<ComboboxSelected>>", self._on_report_matrix_change)
 
         ttk.Label(meta, text="容许误差(%):").grid(row=3, column=0, sticky="e", **pad)
         ttk.Entry(meta, textvariable=self.tolerance_var, width=24).grid(row=3, column=1, sticky="w", **pad)
@@ -326,6 +341,14 @@ class CompareApp:
             self.compare_frame.grid_remove()
             self.report_frame.grid()
             self.report_frame.configure(text="报告配置")
+
+    def _on_compare_matrix_change(self, _event: object | None = None) -> None:
+        self.compare_force_type = self.compare_matrix_type_var.get().strip().upper()
+        self._refresh_compare_elements()
+
+    def _on_report_matrix_change(self, _event: object | None = None) -> None:
+        self.report_force_type = self.report_matrix_type_var.get().strip().upper()
+        self._scan_folder()
 
     def _pick_folder(self) -> None:
         path = filedialog.askdirectory(title="选择文件夹")
@@ -436,26 +459,18 @@ class CompareApp:
                     nports_base = min(nports_a, nports_b)
                     use_text_mode = max(nports_a, nports_b) > MAX_COMBO_NPORTS
                     element_options_a: list[str] = []
-                    element_map_a: dict[str, tuple[int, int]] = {}
+                    element_map_a: dict[str, tuple[int, int, str]] = {}
                     element_options_b: list[str] = []
-                    element_map_b: dict[str, tuple[int, int]] = {}
+                    element_map_b: dict[str, tuple[int, int, str]] = {}
                     if not use_text_mode:
-                        for i in range(nports_a):
-                            for j in range(nports_a):
-                                key = self._format_element(matrix_type, i, j, nports_a)
-                                element_options_a.append(key)
-                                element_map_a[key] = (i, j)
-                        for i in range(nports_b):
-                            for j in range(nports_b):
-                                key = self._format_element(matrix_type, i, j, nports_b)
-                                element_options_b.append(key)
-                                element_map_b[key] = (i, j)
+                        element_options_a, element_map_a = self._build_dual_type_options(nports_a)
+                        element_options_b, element_map_b = self._build_dual_type_options(nports_b)
 
                     snp_count = len(files)
                     default_elements_a = self._build_default_elements(
-                        matrix_type=matrix_type,
                         nports=nports_base,
                         count=snp_count,
+                        force_type=self.report_force_type,
                     )
                     default_elements_b = list(default_elements_a)
                     cases_payload.append(
@@ -728,26 +743,18 @@ class CompareApp:
                 nports = nports_a
                 use_text_mode = max(nports_a, nports_b) > MAX_COMBO_NPORTS
                 element_options_a: list[str] = []
-                element_map_a: dict[str, tuple[int, int]] = {}
+                element_map_a: dict[str, tuple[int, int, str]] = {}
                 element_options_b: list[str] = []
-                element_map_b: dict[str, tuple[int, int]] = {}
+                element_map_b: dict[str, tuple[int, int, str]] = {}
                 if not use_text_mode:
-                    for i in range(nports_a):
-                        for j in range(nports_a):
-                            key = self._format_element(matrix_type, i, j, nports_a)
-                            element_options_a.append(key)
-                            element_map_a[key] = (i, j)
-                    for i in range(nports_b):
-                        for j in range(nports_b):
-                            key = self._format_element(matrix_type, i, j, nports_b)
-                            element_options_b.append(key)
-                            element_map_b[key] = (i, j)
+                    element_options_a, element_map_a = self._build_dual_type_options(nports_a)
+                    element_options_b, element_map_b = self._build_dual_type_options(nports_b)
 
                 snp_count = len(files)
                 default_elements_a = self._build_default_elements(
-                    matrix_type=matrix_type,
                     nports=min(nports_a, nports_b),
                     count=snp_count,
+                    force_type=self.report_force_type,
                 )
                 default_elements_b = list(default_elements_a)
             except Exception as exc:
@@ -806,6 +813,17 @@ class CompareApp:
             return f"{matrix_type}{i + 1}{j + 1}"
         return f"{matrix_type}{i + 1},{j + 1}"
 
+    def _build_dual_type_options(self, nports: int) -> tuple[list[str], dict[str, tuple[int, int, str]]]:
+        options: list[str] = []
+        mapping: dict[str, tuple[int, int, str]] = {}
+        for mtype in ("S", "Z"):
+            for i in range(nports):
+                for j in range(nports):
+                    key = self._format_element(mtype, i, j, nports)
+                    options.append(key)
+                    mapping[key] = (i, j, mtype)
+        return options, mapping
+
     def _pick_default_pair(self, matrix_type: str, nports: int) -> list[str]:
         key = (matrix_type.upper(), nports)
         if key in self.default_pair_cache:
@@ -831,8 +849,22 @@ class CompareApp:
         self.default_pair_cache[key] = pair
         return pair
 
-    def _build_default_elements(self, matrix_type: str, nports: int, count: int) -> list[str]:
-        pair = self._pick_default_pair(matrix_type, nports)
+    def _build_default_elements(
+        self,
+        nports: int,
+        count: int,
+        force_type: str | None,
+    ) -> list[str]:
+        if force_type in {"S", "Z"}:
+            pair = self._pick_default_pair(force_type, nports)
+        else:
+            # Initial rule: diagonal defaults use Z, off-diagonal defaults use S.
+            diag = self._pick_default_pair("Z", nports)[0]
+            if nports <= 1:
+                pair = [diag]
+            else:
+                off = self._pick_default_pair("S", nports)[1] if len(self._pick_default_pair("S", nports)) > 1 else self._pick_default_pair("S", nports)[0]
+                pair = [diag, off]
         if count <= 1:
             return [pair[0]]
         if len(pair) == 1:
@@ -845,30 +877,21 @@ class CompareApp:
             net_a = load_network(str(file_a))
             net_b = load_network(str(file_b))
 
-            matrix_type = self.compare_matrix_type_var.get().strip().upper()
-            self.compare_element_options_a = []
-            self.compare_element_map_a.clear()
-            for i in range(net_a.nports):
-                for j in range(net_a.nports):
-                    key = self._format_element(matrix_type, i, j, net_a.nports)
-                    self.compare_element_options_a.append(key)
-                    self.compare_element_map_a[key] = (i, j)
-            self.compare_element_options_b = []
-            self.compare_element_map_b.clear()
-            for i in range(net_b.nports):
-                for j in range(net_b.nports):
-                    key = self._format_element(matrix_type, i, j, net_b.nports)
-                    self.compare_element_options_b.append(key)
-                    self.compare_element_map_b[key] = (i, j)
+            self.compare_element_options_a, self.compare_element_map_a = self._build_dual_type_options(
+                net_a.nports
+            )
+            self.compare_element_options_b, self.compare_element_map_b = self._build_dual_type_options(
+                net_b.nports
+            )
             self.compare_default_elements_a = self._build_default_elements(
-                matrix_type=matrix_type,
                 nports=net_a.nports,
                 count=self.compare_file_count,
+                force_type=self.compare_force_type,
             )
             self.compare_default_elements_b = self._build_default_elements(
-                matrix_type=matrix_type,
                 nports=net_b.nports,
                 count=self.compare_file_count,
+                force_type=self.compare_force_type,
             )
             self._rebuild_compare_element_selectors()
         except Exception:
@@ -1032,8 +1055,8 @@ class CompareApp:
 
     def _get_selected_compare_elements(
         self,
-    ) -> list[tuple[str, str, tuple[int, int], tuple[int, int]]]:
-        selected: list[tuple[str, str, tuple[int, int], tuple[int, int]]] = []
+    ) -> list[tuple[str, str, tuple[int, int, str], tuple[int, int, str]]]:
+        selected: list[tuple[str, str, tuple[int, int, str], tuple[int, int, str]]] = []
         for var_a, var_b in self.compare_element_var_pairs:
             elem_a = var_a.get().strip()
             elem_b = var_b.get().strip()
@@ -1056,15 +1079,15 @@ class CompareApp:
             raise ValueError("请至少选择一组矩阵元素")
 
         # Deduplicate by pair order
-        dedup: dict[tuple[str, str], tuple[str, str, tuple[int, int], tuple[int, int]]] = {}
+        dedup: dict[tuple[str, str], tuple[str, str, tuple[int, int, str], tuple[int, int, str]]] = {}
         for item in selected:
             dedup[(item[0], item[1])] = item
         return list(dedup.values())
 
     def _get_selected_case_elements(
         self, case: CaseSelector
-    ) -> list[tuple[str, str, tuple[int, int], tuple[int, int]]]:
-        selected: list[tuple[str, str, tuple[int, int], tuple[int, int]]] = []
+    ) -> list[tuple[str, str, tuple[int, int, str], tuple[int, int, str]]]:
+        selected: list[tuple[str, str, tuple[int, int, str], tuple[int, int, str]]] = []
         for var_a, var_b in case.element_var_pairs:
             elem_a = var_a.get().strip()
             elem_b = var_b.get().strip()
@@ -1072,8 +1095,10 @@ class CompareApp:
                 continue
             if case.use_text_mode:
                 try:
-                    idx_a = self._parse_element_to_index(elem_a, case.nports_a)
-                    idx_b = self._parse_element_to_index(elem_b, case.nports_b)
+                    parsed_a = self._parse_element_to_index(elem_a, case.nports_a)
+                    parsed_b = self._parse_element_to_index(elem_b, case.nports_b)
+                    idx_a = (parsed_a[0], parsed_a[1], elem_a.strip().upper()[0])
+                    idx_b = (parsed_b[0], parsed_b[1], elem_b.strip().upper()[0])
                 except ValueError:
                     raise ValueError(
                         f"案例 {case.case_name} 参数格式错误: {elem_a} vs {elem_b}，请用 S1,1 或 Z2,3"
@@ -1090,7 +1115,7 @@ class CompareApp:
         if not selected:
             raise ValueError(f"案例 {case.case_name} 未选择矩阵元素")
 
-        dedup: dict[tuple[str, str], tuple[str, str, tuple[int, int], tuple[int, int]]] = {}
+        dedup: dict[tuple[str, str], tuple[str, str, tuple[int, int, str], tuple[int, int, str]]] = {}
         for item in selected:
             dedup[(item[0], item[1])] = item
         return list(dedup.values())
@@ -1165,8 +1190,7 @@ class CompareApp:
         self,
         file_a: Path,
         file_b: Path,
-        matrix_type: str,
-        element_pairs: list[tuple[str, str, tuple[int, int], tuple[int, int]]],
+        element_pairs: list[tuple[str, str, tuple[int, int, str], tuple[int, int, str]]],
         output_dir: Path,
         progress_cb: Callable[[str], None] | None = None,
     ) -> list[tuple[str, Path, Path, float]]:
@@ -1180,8 +1204,8 @@ class CompareApp:
         for elem_a, elem_b, idx_a, idx_b in element_pairs:
             if progress_cb:
                 progress_cb(f"{elem_a} vs {elem_b}: 计算误差")
-            series_a = extract_parameter_series(net_a, idx_a[0], idx_a[1], matrix_type)
-            series_b = extract_parameter_series(net_b, idx_b[0], idx_b[1], matrix_type)
+            series_a = extract_parameter_series(net_a, idx_a[0], idx_a[1], idx_a[2])
+            series_b = extract_parameter_series(net_b, idx_b[0], idx_b[1], idx_b[2])
 
             aligned = align_and_interpolate(
                 series_a.frequency_hz,
@@ -1194,7 +1218,7 @@ class CompareApp:
 
             pair_label = f"{elem_a}_vs_{elem_b}"
             safe_pair = self._sanitize_name(pair_label)
-            prefix = f"compare_{matrix_type}_{safe_pair}_{safe_a}_vs_{safe_b}"
+            prefix = f"compare_{safe_pair}_{safe_a}_vs_{safe_b}"
             curve_png = output_dir / f"{prefix}_curve.png"
             error_png = output_dir / f"{prefix}_error.png"
 
@@ -1224,6 +1248,100 @@ class CompareApp:
 
         return results
 
+    def _compute_mixed_results_for_preview(
+        self,
+        file_a: Path,
+        file_b: Path,
+        element_pairs: list[tuple[str, str, tuple[int, int, str], tuple[int, int, str]]],
+    ) -> list[dict[str, object]]:
+        net_a = load_network(str(file_a))
+        net_b = load_network(str(file_b))
+        results: list[dict[str, object]] = []
+
+        for elem_a, elem_b, idx_a, idx_b in element_pairs:
+            series_a = extract_parameter_series(net_a, idx_a[0], idx_a[1], idx_a[2])
+            series_b = extract_parameter_series(net_b, idx_b[0], idx_b[1], idx_b[2])
+            aligned = align_and_interpolate(
+                series_a.frequency_hz,
+                series_a.value,
+                series_b.frequency_hz,
+                series_b.value,
+            )
+            err = compute_error_percent(aligned.value_a, aligned.value_b)
+            mean_error = float(np.nanmean(err)) if not np.all(np.isnan(err)) else float("nan")
+            pair_label = f"{elem_a}_vs_{elem_b}"
+            results.append(
+                {
+                    "pair_label": pair_label,
+                    "freq": aligned.frequency_hz,
+                    "value_a": aligned.value_a,
+                    "value_b": aligned.value_b,
+                    "error": err,
+                    "label_a": f"{file_a.name} {elem_a}",
+                    "label_b": f"{file_b.name} {elem_b}",
+                    "mean_error": mean_error,
+                }
+            )
+        return results
+
+    def _render_compare_preview(self, results: list[dict[str, object]]) -> None:
+        for child in self.compare_plot_frame.winfo_children():
+            child.destroy()
+
+        fig = Figure(figsize=(9, 5.5), dpi=100)
+        ax1 = fig.add_subplot(211)
+        ax2 = fig.add_subplot(212)
+        ax1.set_xscale("log")
+        ax1.set_yscale("log")
+        ax2.set_xscale("log")
+
+        for item in results:
+            freq = np.asarray(item["freq"], dtype=float)
+            val_a = np.asarray(item["value_a"], dtype=float)
+            val_b = np.asarray(item["value_b"], dtype=float)
+            err = np.asarray(item["error"], dtype=float)
+            pair = str(item["pair_label"])
+            label_a = str(item["label_a"])
+            label_b = str(item["label_b"])
+
+            ax1.plot(freq, val_a, linewidth=1.3, linestyle="-", label=f"{pair} | {label_a}")
+            ax1.plot(freq, val_b, linewidth=1.3, linestyle="--", label=f"{pair} | {label_b}")
+            ax2.plot(freq, err, linewidth=1.3, label=pair)
+
+        ax1.set_title("参数对比")
+        ax1.set_xlabel("Frequency (Hz)")
+        ax1.set_ylabel("abs(parameter)")
+        ax1.grid(True, which="both", linestyle="--", alpha=0.35)
+        ax1.legend(fontsize=7, ncol=1)
+
+        ax2.set_title("误差曲线")
+        ax2.set_xlabel("Frequency (Hz)")
+        ax2.set_ylabel("Error (%)")
+        ax2.grid(True, which="both", linestyle="--", alpha=0.35)
+        ax2.legend(fontsize=8, ncol=2)
+
+        fig.tight_layout()
+        canvas = FigureCanvasTkAgg(fig, master=self.compare_plot_frame)
+        canvas.draw()
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        self.compare_canvas = canvas
+        self.compare_figure = fig
+        self.compare_save_button.state(["!disabled"])
+
+    def _save_compare_figure(self) -> None:
+        if self.compare_figure is None:
+            messagebox.showerror("错误", "当前没有可保存的对比图")
+            return
+        path = filedialog.asksaveasfilename(
+            title="保存对比图",
+            defaultextension=".png",
+            filetypes=[("PNG Image", "*.png"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        self.compare_figure.savefig(path, dpi=160)
+        messagebox.showinfo("完成", f"图像已保存:\n{path}")
+
     def _run_compare(self) -> None:
         if self.mode_var.get() != "compare":
             messagebox.showerror("错误", "当前为报告模式，请切换到执行比较模式")
@@ -1236,18 +1354,18 @@ class CompareApp:
                 raise ValueError("参数类型仅支持 S/Z")
 
             element_pairs = self._get_selected_compare_elements()
-            results = self._compare_pair_for_mixed_elements(
+            results = self._compute_mixed_results_for_preview(
                 file_a=file_a,
                 file_b=file_b,
-                matrix_type=matrix_type,
-                output_dir=file_a.parent,
                 element_pairs=element_pairs,
             )
+            self.compare_results_cache = results
+            self._render_compare_preview(results)
 
-            lines = [f"执行成功，共生成 {len(results) * 2} 张 PNG"]
-            for element, curve_png, error_png, _ in results:
-                lines.append(f"{element} 参数曲线: {curve_png}")
-                lines.append(f"{element} 误差曲线: {error_png}")
+            lines = [f"执行成功，已在界面显示 {len(results)} 组对比结果。"]
+            for item in results:
+                lines.append(f"{item['pair_label']} 平均误差: {item['mean_error']:.6f}%")
+            lines.append("如需落盘，请点击“保存当前对比图”。")
 
             self.status_var.set("执行比较成功")
             messagebox.showinfo("完成", "\n".join(lines))
@@ -1320,7 +1438,6 @@ class CompareApp:
                 results = self._compare_pair_for_mixed_elements(
                     file_a=case_selector.file_a,
                     file_b=case_selector.file_b,
-                    matrix_type=matrix_type,
                     element_pairs=element_pairs,
                     output_dir=case_assets,
                     progress_cb=lambda msg, case_name=case_selector.case_name: tick(
